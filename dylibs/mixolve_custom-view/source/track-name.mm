@@ -33,7 +33,7 @@ void (*adjust)(bool);
 void (*arrange)();
 void *owner,*track;
 std::string initial;
-NSString *previousText;
+NSString *initialNameDisplay,*previousText;
 __weak NSWindow *window;
 __weak NSView *parent;
 NSTextField *field;
@@ -52,7 +52,8 @@ struct MXVolumeItem {
  std::string text;
  unsigned missed=0;
 };
-std::vector<MXVolumeItem> volumeItems;
+std::vector<MXVolumeItem> volumeItems,nameItems;
+void syncVolumeReadouts();
 void *volumeItemsProject=nullptr;
 int (*swellClassName)(void*,char*,int)=nullptr;
 mx::HookRegistry tcpPaintHooks;
@@ -120,6 +121,10 @@ bool beforeVolumeScrollCommand(void *,int,int,int,int,void *){
  return false;
 }
 
+NSString *displayTrackName(const char *name){
+ return [NSString stringWithUTF8String:name].uppercaseString?:@"";
+}
+
 void finish(bool commit){
  if(!field||finishing)return;
  finishing=true;
@@ -128,30 +133,73 @@ void finish(bool commit){
  if(commit&&project(-1,nullptr,0)==owner&&valid(owner,track,"MediaTrack*")){
   char old[65536]{};trackString(track,"P_NAME",old,false);
   // A different rename while editing must not be overwritten by stale input.
-  if(initial==old&&name&&initial!=name.UTF8String){
+  if(initial==old&&name&&![name isEqualToString:initialNameDisplay]){
    finishVolumeScrollUndo();
    undoBegin(owner);trackString(track,"P_NAME",const_cast<char*>(name.UTF8String),true);
    undoEnd(owner,"Rename track",1);dirty(owner);adjust(false);arrange();
   }
  }
  [w endEditingFor:closing];[closing removeFromSuperview];
- field=nil;track=nullptr;owner=nullptr;parent=nil;window=nil;initial.clear();previousText=nil;
+ field=nil;track=nullptr;owner=nullptr;parent=nil;window=nil;initial.clear();initialNameDisplay=nil;previousText=nil;
  finishing=false;
+ if(host.reg)syncVolumeReadouts();
+}
+NSRect nameRect(void *t){
+ NSRect label=labelRect(t,"P_UI_RECT:tcp.label");
+ return NSWidth(label)>2&&NSHeight(label)>2?NSInsetRect(label,1,1):NSZeroRect;
 }
 bool place(){
  if(!field||!parent||!window||project(-1,nullptr,0)!=owner||!valid(owner,track,"MediaTrack*"))return false;
- NSRect rect=labelRect(track,"P_UI_RECT:tcp.label");if(rect.size.width<=2||rect.size.height<=2)return false;
- rect=NSInsetRect(rect,1,1);
+ NSRect rect=nameRect(track);
+ if(NSIsEmptyRect(rect))return false;
  NSRect local=[parent convertRect:[window convertRectFromScreen:rect] fromView:nil];
- if(!NSIntersectsRect(local,parent.visibleRect))return false;
- if(!NSEqualRects(field.frame,local))field.frame=local;return true;
+ if(!NSContainsRect(parent.visibleRect,local))return false;
+ if(!NSEqualRects(field.frame,local))field.frame=local;
+ return true;
+}
+static CGFloat readoutLineBaseline(NSLayoutManager *layout,NSTextContainer *container,NSFont *font){
+ [layout ensureLayoutForTextContainer:container];
+ return layout.numberOfGlyphs?[layout locationForGlyphAtIndex:0].y:
+     [layout defaultBaselineOffsetForFont:font];
+}
+static CGFloat nameBaseline(NSFont *font,CGFloat height){
+ return round((height+font.capHeight)/2.0);
+}
+// One appearance for the painted value and the live Cocoa field editor.
+// The selection's FOREGROUND is #222222; its highlight must differ from the
+// #222222 control background or the selected digits would disappear.
+static NSColor *volumeBackground(){
+ return [NSColor colorWithSRGBRed:34.0/255.0 green:34.0/255.0 blue:34.0/255.0 alpha:1];
+}
+static NSColor *volumeSelectionBackground(){
+ return [NSColor colorWithSRGBRed:184.0/255.0 green:184.0/255.0 blue:184.0/255.0 alpha:1];
+}
+static void styleReadoutEditor(NSTextView *editor){
+ if(![editor isKindOfClass:NSTextView.class])return;
+ editor.drawsBackground=YES;
+ editor.backgroundColor=volumeBackground();
+ editor.textColor=NSColor.whiteColor;
+ editor.insertionPointColor=NSColor.whiteColor;
+ editor.selectedTextAttributes=@{
+  NSBackgroundColorAttributeName:volumeSelectionBackground(),
+  NSForegroundColorAttributeName:volumeBackground()
+ };
+ editor.automaticQuoteSubstitutionEnabled=NO;
+ editor.automaticDashSubstitutionEnabled=NO;
+ editor.automaticTextReplacementEnabled=NO;
+ editor.automaticSpellingCorrectionEnabled=NO;
 }
 void selectionStyle(){
  NSTextView *text=(NSTextView*)field.currentEditor;
  if(![text isKindOfClass:NSTextView.class])return;
- text.textColor=NSColor.whiteColor;text.insertionPointColor=NSColor.whiteColor;
- text.selectedTextAttributes=@{NSBackgroundColorAttributeName:[NSColor colorWithCalibratedWhite:119.0/255 alpha:1],NSForegroundColorAttributeName:NSColor.whiteColor};
- text.automaticQuoteSubstitutionEnabled=NO;text.automaticDashSubstitutionEnabled=NO;text.automaticTextReplacementEnabled=NO;text.automaticSpellingCorrectionEnabled=NO;
+ text.textContainer.lineFragmentPadding=0;
+ CGFloat baseline=readoutLineBaseline(text.layoutManager,text.textContainer,text.font);
+ text.textContainerInset=NSMakeSize(0,MAX(0.0,nameBaseline(text.font,NSHeight(field.bounds))-baseline));
+ styleReadoutEditor(text);
+ text.drawsBackground=NO;
+ text.focusRingType=NSFocusRingTypeNone;
+ if([text.superview isKindOfClass:NSClipView.class])
+  [(NSClipView*)text.superview setDrawsBackground:NO];
 }
 void uppercase(){
  NSTextView *text=(NSTextView*)field.currentEditor;
@@ -175,12 +223,48 @@ void uppercase(){
  text.selectedRange=NSMakeRange(start,end-start);previousText=[text.string copy];
 }
 }
+static NSFont *trackNameFont(){
+ return [NSFont fontWithName:@"IosevkaCharonMono-Medium" size:16]?:
+     [NSFont monospacedSystemFontOfSize:16 weight:NSFontWeightMedium];
+}
+static NSRect nameTextRect(NSRect cell){
+ CGFloat scale=(NSHeight(cell)+2.0)/20.0;
+ CGFloat left=MAX(0.0,6.0*scale-1.0);
+ CGFloat right=MAX(0.0,2.0*scale-1.0);
+ return NSMakeRect(NSMinX(cell)+left,NSMinY(cell),
+                   MAX(1.0,NSWidth(cell)-left-right),NSHeight(cell));
+}
+@interface MXTCPNameField : NSTextField
+@end
+@implementation MXTCPNameField
+-(void)drawRect:(NSRect)dirty{
+ // The field editor owns the glyphs and selection. Painting the cell's
+ // string here would draw a second copy at the cell's passive baseline.
+ [self.backgroundColor setFill];
+ NSRectFill(dirty);
+}
+@end
+@interface MXTCPVolumeLayoutManager : NSLayoutManager
+@property(nonatomic) CGFloat readoutScale;
+@end
 @interface MXTCPNameCell : NSTextFieldCell
+@property(nonatomic,strong) NSTextView *nameEditor;
 @end
 @implementation MXTCPNameCell
+-(NSTextView*)fieldEditorForView:(NSView*)view{
+ (void)view;
+ if(!self.nameEditor){
+  self.nameEditor=[[NSTextView alloc]initWithFrame:NSZeroRect];
+  [self.nameEditor.textContainer replaceLayoutManager:[MXTCPVolumeLayoutManager new]];
+  self.nameEditor.fieldEditor=YES;
+ }
+ return self.nameEditor;
+}
 -(NSRect)drawingRectForBounds:(NSRect)rect{
- rect=[super drawingRectForBounds:rect];CGFloat height=self.font.ascender-self.font.descender+2;
- if(rect.size.height>height){rect.origin.y+=floor((rect.size.height-height)/2);rect.size.height=height;}return rect;
+ return nameTextRect(rect);
+}
+-(NSRect)editingRectForBounds:(NSRect)rect{
+ return [self drawingRectForBounds:rect];
 }
 @end
 @interface MXTCPNameDelegate : NSObject<NSTextFieldDelegate>
@@ -195,23 +279,14 @@ void uppercase(){
  return NO;
 }
 @end
-// One appearance for the painted value and the live Cocoa field editor.
-// The selection's FOREGROUND is #222222; its highlight must differ from the
-// #222222 control background or the selected digits would disappear.
-static NSColor *volumeBackground(){
- return [NSColor colorWithSRGBRed:34.0/255.0 green:34.0/255.0 blue:34.0/255.0 alpha:1];
-}
-static NSColor *volumeSelectionBackground(){
- return [NSColor colorWithSRGBRed:184.0/255.0 green:184.0/255.0 blue:184.0/255.0 alpha:1];
-}
-// Use the regular Charon face in both readout modes.
+// Use the same Medium face in both readout modes.
 static NSFont *trackVolumeFont(CGFloat width){
  constexpr CGFloat pointSize=16.0;
- NSFont *base=[NSFont fontWithName:@"IosevkaCharonMono-Regular" size:pointSize]
-     ?: [NSFont monospacedSystemFontOfSize:pointSize weight:NSFontWeightRegular];
+ NSFont *base=[NSFont fontWithName:@"IosevkaCharonMono-Medium" size:pointSize]
+     ?: [NSFont monospacedSystemFontOfSize:pointSize weight:NSFontWeightMedium];
  if(width<=0)return base;
  CGFloat needed=MAX([@"+00.00" sizeWithAttributes:@{NSFontAttributeName:base}].width,
-                    [@"MUTED" sizeWithAttributes:@{NSFontAttributeName:base}].width);
+                    [[NSString stringWithUTF8String:mx::trackVolumeMutedText] sizeWithAttributes:@{NSFontAttributeName:base}].width);
  if(needed<=MAX(1.0,width-4.0))return base;
  CGFloat smaller=mx::trackVolumeFontSize(width,needed,pointSize);
  return [NSFont fontWithDescriptor:base.fontDescriptor size:smaller]?:base;
@@ -220,9 +295,7 @@ static NSFont *trackVolumeFont(CGFloat width){
 // and TextKit glyph metrics across the editable and passive readout.
 static CGFloat volumeTextInset(NSLayoutManager *layout,NSTextContainer *container,
                                NSFont *font,CGFloat height,CGFloat scale){
- [layout ensureLayoutForTextContainer:container];
- CGFloat lineBaseline=layout.numberOfGlyphs?
-     [layout locationForGlyphAtIndex:0].y:[layout defaultBaselineOffsetForFont:font];
+ CGFloat lineBaseline=readoutLineBaseline(layout,container,font);
  CGFloat baseline=height-mx::trackVolumeBaseline(height,font.capHeight,scale);
  return MAX(0.0,baseline-lineBaseline)+0.5/scale;
 }
@@ -235,21 +308,6 @@ static void alignVolumeEditor(NSTextView *editor,CGFloat height){
  CGFloat inset=volumeTextInset(editor.layoutManager,editor.textContainer,font,height,scale);
  editor.textContainerInset=NSMakeSize(0,inset);
 }
-static void styleVolumeEditor(NSTextView *editor){
- if(![editor isKindOfClass:NSTextView.class])return;
- editor.drawsBackground=YES;
- editor.backgroundColor=volumeBackground();
- editor.textColor=NSColor.whiteColor;
- editor.insertionPointColor=NSColor.whiteColor;
- editor.selectedTextAttributes=@{
-  NSBackgroundColorAttributeName:volumeSelectionBackground(),
-  NSForegroundColorAttributeName:volumeBackground()
- };
- editor.automaticQuoteSubstitutionEnabled=NO;
- editor.automaticDashSubstitutionEnabled=NO;
- editor.automaticTextReplacementEnabled=NO;
- editor.automaticSpellingCorrectionEnabled=NO;
-}
 static NSRect volumeEditorTextBand(NSTextView *editor,NSUInteger glyph){
  NSLayoutManager *layout=editor.layoutManager;
  NSFont *font=editor.font;
@@ -261,9 +319,6 @@ static NSRect volumeEditorTextBand(NSTextView *editor,NSUInteger glyph){
  CGFloat height=ceil(font.capHeight*scale)/scale;
  return NSMakeRect(0,editor.textContainerOrigin.y+baseline-height,0,height);
 }
-@interface MXTCPVolumeLayoutManager : NSLayoutManager
-@property(nonatomic) CGFloat readoutScale;
-@end
 @implementation MXTCPVolumeLayoutManager
 -(void)drawGlyphsForGlyphRange:(NSRange)glyphs atPoint:(NSPoint)origin{
  CGFloat scale=MAX(1.0,self.firstTextView.window.backingScaleFactor?:self.readoutScale);
@@ -391,6 +446,7 @@ static NSRect volumeEditorTextBand(NSTextView *editor,NSUInteger glyph){
 // not reliably retain keyboard focus and left editing effectively disabled.
 @interface MXTCPVolumeOverlay : NSView
 @property(nonatomic,copy) NSString *volumeText;
+@property(nonatomic) BOOL showsTrackName;
 @end
 @implementation MXTCPVolumeOverlay
 -(BOOL)isOpaque{return YES;}
@@ -403,32 +459,36 @@ static NSRect volumeEditorTextBand(NSTextView *editor,NSUInteger glyph){
  NSRectFill(cell);
  if(!self.volumeText.length)return;
 
- NSFont *font=trackVolumeFont(NSWidth(cell));
+ const bool name=self.showsTrackName;
+ NSFont *font=name?trackNameFont():trackVolumeFont(NSWidth(cell));
  NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];
- paragraph.alignment=NSTextAlignmentCenter;
+ paragraph.alignment=name?NSTextAlignmentLeft:NSTextAlignmentCenter;
+ if(name)paragraph.lineBreakMode=NSLineBreakByClipping;
  NSTextStorage *text=[[NSTextStorage alloc]initWithString:self.volumeText attributes:@{
   NSFontAttributeName:font,
   NSForegroundColorAttributeName:NSColor.whiteColor,
   NSParagraphStyleAttributeName:paragraph
  }];
  MXTCPVolumeLayoutManager *layout=[MXTCPVolumeLayoutManager new];
+ NSRect textRect=name?nameTextRect(cell):cell;
  NSTextContainer *container=[[NSTextContainer alloc]initWithSize:
-     NSMakeSize(NSWidth(cell),NSHeight(cell)+font.pointSize)];
+     NSMakeSize(name?CGFLOAT_MAX:NSWidth(textRect),NSHeight(textRect)+font.pointSize)];
  container.lineFragmentPadding=0;
  container.maximumNumberOfLines=1;
  [text addLayoutManager:layout];
  [layout addTextContainer:container];
  CGFloat scale=MAX(1.0,self.window.backingScaleFactor);
  layout.readoutScale=scale;
- CGFloat inset=volumeTextInset(layout,container,font,NSHeight(cell),scale);
+ CGFloat inset=name?nameBaseline(font,NSHeight(cell))-readoutLineBaseline(layout,container,font):
+     volumeTextInset(layout,container,font,NSHeight(cell),scale);
  NSRange glyphs=[layout glyphRangeForTextContainer:container];
  if(!glyphs.length)return;
  // The scrolling field editor snaps its centered origin to a whole point.
  CGFloat glyphX=[layout locationForGlyphAtIndex:glyphs.location].x;
- CGFloat x=NSMinX(cell)+floor(glyphX)-glyphX;
+ CGFloat x=NSMinX(textRect)+floor(glyphX)-glyphX;
  [NSGraphicsContext saveGraphicsState];
- NSRectClip(cell);
- [layout drawGlyphsForGlyphRange:glyphs atPoint:NSMakePoint(x,NSMinY(cell)+inset)];
+ NSRectClip(NSIntersectionRect(cell,name?textRect:cell));
+ [layout drawGlyphsForGlyphRange:glyphs atPoint:NSMakePoint(x,NSMinY(textRect)+inset)];
  [NSGraphicsContext restoreGraphicsState];
 }
 @end
@@ -440,7 +500,7 @@ bool finishVolume(bool commit);
 @implementation MXTCPVolumeDelegate
 -(void)controlTextDidBeginEditing:(NSNotification*)note{
  NSTextField *control=(NSTextField*)note.object;
- styleVolumeEditor((NSTextView*)control.currentEditor);
+ styleReadoutEditor((NSTextView*)control.currentEditor);
 }
 -(BOOL)control:(NSControl*)control textView:(NSTextView*)text doCommandBySelector:(SEL)cmd{
  (void)control;(void)text;
@@ -532,6 +592,7 @@ bool volumeReadoutIsCovered(const MXVolumeItem &item,NSRect screen){
 }
 void hideVolumeOverlay(){
  for(auto &item:volumeItems)item.canvas.hidden=YES;
+ for(auto &item:nameItems)item.canvas.hidden=YES;
 }
 void volumeDiagnostic(const char *message, NSRect rect){
  static std::string previous;
@@ -576,7 +637,7 @@ bool focusVolumeEditor(){
  [volumeField selectText:nil];
  editor=(NSTextView*)volumeField.currentEditor;
  if(![editor isKindOfClass:NSTextView.class]||![w makeFirstResponder:editor])return false;
- styleVolumeEditor(editor);
+ styleReadoutEditor(editor);
  alignVolumeEditor(editor,NSHeight(volumeField.bounds));
  if(hasDraft)editor.selectedRange=NSMakeRange(editor.string.length,0);
  return true;
@@ -604,21 +665,24 @@ void positionVolumeCaret(NSEvent *event){
  editor.selectedRange=NSMakeRange(volumeSelectionAnchor,0);
  [editor setNeedsDisplay:YES];
 }
-void updateVolumeReadout(void *t,NSView *hostView,NSRect location,bool hidden){
- auto it=std::find_if(volumeItems.begin(),volumeItems.end(),
+void updateVolumeReadout(void *t,NSView *hostView,NSRect location,bool hidden,bool name=false){
+ auto &items=name?nameItems:volumeItems;
+ auto it=std::find_if(items.begin(),items.end(),
      [t](const MXVolumeItem &item){return item.track==t;});
- if(it==volumeItems.end()){
+ if(it==items.end()){
   MXTCPVolumeOverlay *canvas=[[MXTCPVolumeOverlay alloc]initWithFrame:location];
+  canvas.showsTrackName=name;
   canvas.wantsLayer=YES;
   canvas.layer.opaque=YES;
-  volumeItems.push_back({t,canvas,"",0});
-  it=volumeItems.end()-1;
+  items.push_back({t,canvas,"",0});
+  it=items.end()-1;
  }
  auto &item=*it;
  item.missed=0;
  if(item.canvas.superview!=hostView){
   [item.canvas removeFromSuperview];
-  NSTextField *editor=volumeTrack==t&&volumeField.superview==hostView?volumeField:nil;
+  NSTextField *editor=name?(track==t?field:nil):(volumeTrack==t?volumeField:nil);
+  if(editor.superview!=hostView)editor=nil;
   [hostView addSubview:item.canvas positioned:editor?NSWindowBelow:NSWindowAbove relativeTo:editor];
  }
  if(!NSEqualRects(item.canvas.frame,location)){
@@ -626,7 +690,11 @@ void updateVolumeReadout(void *t,NSView *hostView,NSRect location,bool hidden){
   item.canvas.frame=location;
   if(resized)[item.canvas setNeedsDisplay:YES];
  }
- const std::string text=mx::trackVolumeDisplay(trackNumber(t,"D_VOL"));
+ std::string text;
+ if(name){
+  char currentName[65536]{};
+  if(trackString(t,"P_NAME",currentName,false))text=displayTrackName(currentName).UTF8String;
+ }else text=mx::trackVolumeDisplay(trackNumber(t,"D_VOL"),trackNumber(t,"B_MUTE")!=0.0);
  if(text!=item.text){
   item.text=text;
   MXTCPVolumeOverlay *canvas=(MXTCPVolumeOverlay*)item.canvas;
@@ -779,49 +847,57 @@ void beginVolume(void *t,NSView *view){
  if(!w.isKeyWindow&&NSApp.isActive)[w makeKeyWindow];
  if(focusVolumeEditor())volumeDiagnostic("edit: inline field focused",screen);
 }
+bool refreshReadout(void *t,NSRect rect,std::vector<MXVolumeItem> &items,bool editing,bool name){
+ if(NSWidth(rect)<15||NSHeight(rect)<9)return false;
+ if(!volumeVisibleAtPoint(t,rect)){
+  auto existing=std::find_if(items.begin(),items.end(),
+      [t](const MXVolumeItem &item){return item.track==t;});
+  // An overlapping FX window can temporarily mask the native TCP hit.
+  if(existing!=items.end()&&volumeReadoutIsCovered(*existing,rect)){
+   existing->missed=0;
+   existing->canvas.hidden=editing;
+  }
+  return false;
+ }
+ NSView *hostView=volumeHostForScreenRect(rect);
+ NSWindow *hostWindow=hostView.window;
+ if(!hostWindow)return false;
+ NSRect location=[hostView convertRect:[hostWindow convertRectFromScreen:rect] fromView:nil];
+ if(!NSIntersectsRect(location,hostView.bounds))return false;
+ updateVolumeReadout(t,hostView,location,editing,name);
+ return true;
+}
+void clearReadouts(std::vector<MXVolumeItem> &items){
+ for(auto &item:items)[item.canvas removeFromSuperview];
+ items.clear();
+}
+void pruneReadouts(std::vector<MXVolumeItem> &items,void *p,NSRect (*screenRect)(void*)){
+ for(auto it=items.begin();it!=items.end();){
+  if(it->missed&&(it->missed>=3||!valid(p,it->track,"MediaTrack*")||
+     !volumeReadoutMatches(*it,screenRect(it->track))))it->canvas.hidden=YES;
+  if(it->missed>=50){[it->canvas removeFromSuperview];it=items.erase(it);}
+  else ++it;
+ }
+}
 void refreshVolumeReadouts(){
  void *p=project(-1,nullptr,0);
- // Track pointers may be reused on project/tab switch. Don't let an old
- // project's overlay briefly paint over a different track with the same ptr.
  if(p!=volumeItemsProject){
-  for(auto &item:volumeItems)[item.canvas removeFromSuperview];
-  volumeItems.clear();
+  clearReadouts(volumeItems);
+  clearReadouts(nameItems);
   volumeItemsProject=p;
  }
  if(!p||!countTracks||!trackNumber||!getTrack){hideVolumeOverlay();return;}
  for(auto &item:volumeItems)++item.missed;
- int visible=0;
+ for(auto &item:nameItems)++item.missed;
+ bool visible=false;
  for(int i=0,n=countTracks(p);i<n;i++){
   void *t=getTrack(p,i);
-  NSRect r=volumeRect(t);
-  if(r.size.width<15||r.size.height<9)continue;
-  if(!volumeVisibleAtPoint(t,r)){
-   auto existing=std::find_if(volumeItems.begin(),volumeItems.end(),
-       [t](const MXVolumeItem &item){return item.track==t;});
-   // Window overlap can temporarily mask the native TCP hit. Keep the
-   // verified overlay in its own window so the compositor clips it.
-   if(existing!=volumeItems.end()&&volumeReadoutIsCovered(*existing,r)){
-    existing->missed=0;
-    existing->canvas.hidden=(volumeField&&volumeTrack==t);
-   }
-   continue;
-  }
-  NSView *hostView=volumeHostForScreenRect(r);
-  NSWindow *hostWindow=hostView.window;
-  if(!hostWindow)continue;
-  NSRect location=[hostView convertRect:[hostWindow convertRectFromScreen:r] fromView:nil];
-  if(!NSIntersectsRect(location,hostView.bounds))continue;
-  ++visible;
-  updateVolumeReadout(t,hostView,location,volumeField&&volumeTrack==t);
+  if(!t)continue;
+  visible|=refreshReadout(t,volumeRect(t),volumeItems,volumeField&&volumeTrack==t,false);
+  refreshReadout(t,nameRect(t),nameItems,field&&track==t,true);
  }
- for(auto it=volumeItems.begin();it!=volumeItems.end();){
-  // A missed hit can keep its cached view, but never a stale screen position.
-  if(it->missed&&(it->missed>=3||!valid(p,it->track,"MediaTrack*")||
-     !volumeReadoutMatches(*it,volumeRect(it->track))))
-   it->canvas.hidden=YES;
-  if(it->missed>=50){[it->canvas removeFromSuperview];it=volumeItems.erase(it);}
-  else ++it;
- }
+ pruneReadouts(volumeItems,p,volumeRect);
+ pruneReadouts(nameItems,p,nameRect);
  if(visible)volumeDiagnostic("readouts attached to native TCP window",NSZeroRect);
 }
 
@@ -864,19 +940,24 @@ void open(void *t,NSView *view,NSWindow *w){
  if(field)finish(true);
  owner=project(-1,nullptr,0);track=t;parent=view;window=w;
  char name[65536]{};trackString(track,"P_NAME",name,false);initial=name;
- field=[[NSTextField alloc]initWithFrame:NSZeroRect];
+ field=[[MXTCPNameField alloc]initWithFrame:NSZeroRect];
  field.cell=[[MXTCPNameCell alloc]initTextCell:@""];
- field.font=[NSFont fontWithName:@"CharonMonoCaps-Bold" size:16]?:[NSFont monospacedSystemFontOfSize:16 weight:NSFontWeightBold];
- field.stringValue=[NSString stringWithUTF8String:name]?:@"";previousText=field.stringValue;
- field.textColor=NSColor.whiteColor;field.backgroundColor=[NSColor colorWithCalibratedWhite:34.0/255 alpha:1];
+ field.font=trackNameFont();
+ field.lineBreakMode=NSLineBreakByClipping;
+ initialNameDisplay=displayTrackName(name);
+ field.stringValue=initialNameDisplay;previousText=initialNameDisplay;
+ field.textColor=NSColor.whiteColor;field.backgroundColor=volumeBackground();
  field.drawsBackground=YES;field.bordered=NO;field.bezeled=NO;field.focusRingType=NSFocusRingTypeNone;
  field.editable=YES;field.selectable=YES;field.delegate=delegate;
  field.cell.usesSingleLineMode=YES;field.cell.scrollable=YES;field.cell.wraps=NO;
- [view addSubview:field];if(!place()){finish(false);return;}
- NSTextView *editor=(NSTextView*)[w fieldEditor:YES forObject:field];
+ if(!place()){finish(false);return;}
+ for(auto &item:nameItems)if(item.track==t)item.canvas.hidden=YES;
+ [view addSubview:field positioned:NSWindowAbove relativeTo:nil];
+ NSTextView *editor=[(MXTCPNameCell*)field.cell fieldEditorForView:field];
  if(!editor){finish(false);return;}
  editor.fieldEditor=YES;
- [field.cell selectWithFrame:field.bounds inView:field editor:editor delegate:field start:0 length:field.stringValue.length];
+ NSRect textFrame=[field.cell editingRectForBounds:field.bounds];
+ [field.cell selectWithFrame:textFrame inView:field editor:editor delegate:field start:0 length:field.stringValue.length];
  if(![w makeFirstResponder:editor]){finish(false);return;}
  selectionStyle();editor.selectedRange=NSMakeRange(0,editor.string.length);
 }
@@ -1034,11 +1115,20 @@ bool mouseEvent(NSEvent *event){
   volumePress={t,p,rect,event.windowNumber,false};
   return true;
  }
+ if(event.clickCount>=2&&p){
+  void *t=getTrackFromPoint((int)floor(point.x),(int)floor(point.y),nullptr);
+  if(t&&valid(p,t,"MediaTrack*")){
+   NSRect label=labelRect(t,"P_UI_RECT:tcp.label");
+   NSView *tcp=contains(label,point)?volumeHostForScreenRect(label):nil;
+   if(tcp.window==event.window){
+    open(t,tcp,event.window);swallowRelease=true;return true;
+   }
+  }
+ }
  NSString *targetClass=NSStringFromClass(target.class);
  if(![targetClass containsString:@"REAPERTCPDisplay"]&&![targetClass containsString:@"TCPReadoutCanvas"])return false;
  for(int i=0;i<countTracks(p);i++){
   void *t=getTrack(p,i);NSRect label=labelRect(t,"P_UI_RECT:tcp.label");
-  if(contains(label,point)&&event.clickCount>=2){open(t,target,event.window);swallowRelease=true;return true;}
   // Keep the old editor's suppression of clicks on envelope-name labels.
   NSRect panel=labelRect(t,"P_UI_RECT:tcp.size");
   if(label.size.width>0&&panel.size.height>0&&point.x>=label.origin.x&&point.x<NSMaxX(label)){
@@ -1062,14 +1152,17 @@ void tick(){
  if(![text isKindOfClass:NSTextView.class])return;
  NSTextField *native=(NSTextField*)text.delegate;
  if(![native isKindOfClass:NSTextField.class]||native.tag!=1000)return;
- NSView *view=native.superview;
- while(view&&![NSStringFromClass(view.class) containsString:@"REAPERTCPDisplay"]&&![NSStringFromClass(view.class) containsString:@"TCPReadoutCanvas"])view=view.superview;
- if(!view)return;
+
  NSRect rect=[w convertRectToScreen:[native convertRect:native.bounds toView:nil]];
  void *p=project(-1,nullptr,0);
  for(int i=0;i<countTracks(p);i++){
   void *t=getTrack(p,i);NSRect label=labelRect(t,"P_UI_RECT:tcp.label");
-  if(label.size.width>0&&fabs(label.origin.x-rect.origin.x)<=3&&fabs(NSMaxY(label)-NSMaxY(rect))<=3){
+  // The native field can include padding outside the WALTER label.
+  NSRect overlap=NSIntersectionRect(label,rect);
+  if(NSIsEmptyRect(overlap)||NSHeight(overlap)<NSHeight(label)/2.0||
+     NSWidth(overlap)<NSWidth(label)/2.0)continue;
+  NSView *view=volumeHostForScreenRect(label);
+  if(view&&view.window==w&&[native isDescendantOf:view]){
    NSEvent *escape=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil characters:@"\033" charactersIgnoringModifiers:@"\033" isARepeat:NO keyCode:53];
    [w sendEvent:escape];open(t,view,w);return;
   }
@@ -1082,9 +1175,13 @@ extern "C" void MixolveUpdateTCPVolumeLayout(NSEvent *event,bool afterDispatch){
  if(!w)return;
  if(event.type==NSEventTypeScrollWheel){
   auto inWindow=[w](const MXVolumeItem &item){return item.canvas.window==w;};
-  if(w!=volumeWindow&&std::none_of(volumeItems.begin(),volumeItems.end(),inWindow))return;
+  if(w!=volumeWindow&&w!=window&&std::none_of(volumeItems.begin(),volumeItems.end(),inWindow)&&
+     std::none_of(nameItems.begin(),nameItems.end(),inWindow))return;
   if(afterDispatch)tickVolume(true);
-  else for(auto &item:volumeItems)if(inWindow(item))item.canvas.hidden=YES;
+  else{
+   for(auto &item:volumeItems)if(inWindow(item))item.canvas.hidden=YES;
+   for(auto &item:nameItems)if(inWindow(item))item.canvas.hidden=YES;
+  }
   return;
  }
  if(!afterDispatch&&event.type==NSEventTypeLeftMouseDown){
@@ -1131,8 +1228,9 @@ extern "C" bool MixolveTrackNameEntry(ep::Info *info){
    tcpPaintHooks.uninstall();
    finishVolume(false);finish(false);
    hideVolumeOverlay();
-   for(auto &item:volumeItems)[item.canvas removeFromSuperview];
-   volumeItems.clear();volumeItemsProject=nullptr;
+   clearReadouts(volumeItems);
+   clearReadouts(nameItems);
+   volumeItemsProject=nullptr;
   }
   host={};delegate=nil;volumeDelegate=nil;
   nativeVolumeTCP=nil;tcpTrackingWindow=nil;swellClassName=nullptr;

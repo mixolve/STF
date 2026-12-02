@@ -13,6 +13,7 @@ struct TrackVolumeRange {
     double minDb = -72.0;
     double maxDb = 12.0;
 };
+inline constexpr char trackVolumeMutedText[] = "_MUTED";
 inline constexpr double trackVolumeMuteThresholdDb = -63.99;
 
 inline double volumeGainFromDb(double db) {
@@ -22,8 +23,8 @@ inline double muteTrackVolumeBelowThreshold(double linear) {
     static const double thresholdGain = volumeGainFromDb(trackVolumeMuteThresholdDb - 1e-9);
     return linear < thresholdGain ? 0.0 : linear;
 }
-inline std::string trackVolumeDisplay(double linear) {
-    if (muteTrackVolumeBelowThreshold(linear) == 0.0 || !std::isfinite(linear)) return "MUTED";
+inline std::string trackVolumeDisplay(double linear, bool muted = false) {
+    if (muted || muteTrackVolumeBelowThreshold(linear) == 0.0 || !std::isfinite(linear)) return trackVolumeMutedText;
     double db = 20.0 * std::log10(linear);
     // Avoid "-00.00" for a value that rounds to zero.
     if (std::abs(db) < .005) db = 0.0;
@@ -44,7 +45,7 @@ inline bool parseTrackVolume(const std::string &source, double &linear, TrackVol
         s.resize(s.size()-2);
         while (!s.empty() && s.back() == ' ') s.pop_back();
     }
-    if (s == "MUTED" || s == "muted" || s == "Muted" ||
+    if (s == trackVolumeMutedText || s == "_muted" || s == "MUTED" || s == "muted" || s == "Muted" ||
         s == "-inf" || s == "-INF" || s == "-infinity" || s == "-INFINITY") {
         linear = 0.0; return true;
     }
