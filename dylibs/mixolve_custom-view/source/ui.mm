@@ -18,7 +18,7 @@
 #include <cstring>
 #include <cctype>
 
-static const char *kMixolveToolbarBuild="mixolve_toolbar_v120_track_name_medium_caps";
+static const char *kMixolveToolbarBuild="mixolve_toolbar_v133_volume_scroll_mute_guard";
 // The action ID matches the other REAPER action registrations; the visible
 // name uses the same lowercase mixolve_custom-view prefix.
 struct MXReadoutAction { int section; const char *id; const char *name; };

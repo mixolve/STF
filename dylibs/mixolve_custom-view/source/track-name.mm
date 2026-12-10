@@ -31,6 +31,7 @@ void (*undoEnd)(void*,const char*,int);
 void (*dirty)(void*);
 void (*adjust)(bool);
 void (*arrange)();
+void *folderLayoutMigrationProject=nullptr;
 void *owner,*track;
 std::string initial;
 NSString *initialNameDisplay,*previousText;
@@ -51,14 +52,21 @@ struct MXVolumeItem {
  NSView *canvas=nil;
  std::string text;
  unsigned missed=0;
+ bool paintsReadoutsInline=false;
+ bool inlineReadoutVisible=false;
 };
 std::vector<MXVolumeItem> volumeItems,nameItems;
+std::vector<NSView*> collapsedFolderMasks;
 void syncVolumeReadouts();
 void *volumeItemsProject=nullptr;
 int (*swellClassName)(void*,char*,int)=nullptr;
+void *(*swellGetDlgItem)(void*,int)=nullptr;
 mx::HookRegistry tcpPaintHooks;
 __weak NSView *nativeVolumeTCP;
 __weak NSWindow *tcpTrackingWindow;
+__weak NSWindow *tcpScrollWindow;
+__weak NSWindow *folderClickWindow;
+
 bool refreshingVolumeReadouts=false;
 __weak NSWindow *volumeWindow;
 __weak NSView *volumeParent;
@@ -146,7 +154,17 @@ void finish(bool commit){
 }
 NSRect nameRect(void *t){
  NSRect label=labelRect(t,"P_UI_RECT:tcp.label");
- return NSWidth(label)>2&&NSHeight(label)>2?NSInsetRect(label,1,1):NSZeroRect;
+ if(NSWidth(label)<=2||NSHeight(label)<=2)return NSZeroRect;
+ NSRect content=NSInsetRect(label,1,1);
+ if(trackNumber&&trackNumber(t,"I_RECARM")!=0.0){
+  // Leave the native WALTER armed label above the name's background.
+  NSRect marker=labelRect(t,"P_UI_RECT:tcp.custom.armedLabel");
+  constexpr CGFloat markerWidthAtNormalScale=24.0,labelHeightAtNormalScale=20.0;
+  const CGFloat markerLeft=NSIntersectsRect(label,marker)?NSMinX(marker):
+      NSMaxX(label)-markerWidthAtNormalScale*NSHeight(label)/labelHeightAtNormalScale;
+  content.size.width=MIN(NSWidth(content),markerLeft-NSMinX(content));
+ }
+ return NSWidth(content)>0?content:NSZeroRect;
 }
 bool place(){
  if(!field||!parent||!window||project(-1,nullptr,0)!=owner||!valid(owner,track,"MediaTrack*"))return false;
@@ -441,30 +459,15 @@ static NSRect volumeEditorTextBand(NSTextView *editor,NSUInteger glyph){
  return [self drawingRectForBounds:rect];
 }
 @end
-// Editing lives in the SAME NSWindow as the TCP. The working track-name
-// editor uses the native window field editor; a borderless child window did
-// not reliably retain keyboard focus and left editing effectively disabled.
-@interface MXTCPVolumeOverlay : NSView
-@property(nonatomic,copy) NSString *volumeText;
-@property(nonatomic) BOOL showsTrackName;
-@end
-@implementation MXTCPVolumeOverlay
--(BOOL)isOpaque{return YES;}
--(BOOL)isFlipped{return YES;}
--(NSView*)hitTest:(NSPoint)point{(void)point;return nil;}
--(void)drawRect:(NSRect)dirty{
- (void)dirty;
- NSRect cell=self.bounds;
+static void drawTCPReadout(NSString *value,NSRect cell,bool name,CGFloat scale){
  [volumeBackground() setFill];
  NSRectFill(cell);
- if(!self.volumeText.length)return;
-
- const bool name=self.showsTrackName;
+ if(!value.length)return;
  NSFont *font=name?trackNameFont():trackVolumeFont(NSWidth(cell));
  NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];
  paragraph.alignment=name?NSTextAlignmentLeft:NSTextAlignmentCenter;
  if(name)paragraph.lineBreakMode=NSLineBreakByClipping;
- NSTextStorage *text=[[NSTextStorage alloc]initWithString:self.volumeText attributes:@{
+ NSTextStorage *text=[[NSTextStorage alloc]initWithString:value attributes:@{
   NSFontAttributeName:font,
   NSForegroundColorAttributeName:NSColor.whiteColor,
   NSParagraphStyleAttributeName:paragraph
@@ -477,7 +480,6 @@ static NSRect volumeEditorTextBand(NSTextView *editor,NSUInteger glyph){
  container.maximumNumberOfLines=1;
  [text addLayoutManager:layout];
  [layout addTextContainer:container];
- CGFloat scale=MAX(1.0,self.window.backingScaleFactor);
  layout.readoutScale=scale;
  CGFloat inset=name?nameBaseline(font,NSHeight(cell))-readoutLineBaseline(layout,container,font):
      volumeTextInset(layout,container,font,NSHeight(cell),scale);
@@ -490,6 +492,28 @@ static NSRect volumeEditorTextBand(NSTextView *editor,NSUInteger glyph){
  NSRectClip(NSIntersectionRect(cell,name?textRect:cell));
  [layout drawGlyphsForGlyphRange:glyphs atPoint:NSMakePoint(x,NSMinY(textRect)+inset)];
  [NSGraphicsContext restoreGraphicsState];
+}
+// Editing lives in the SAME NSWindow as the TCP. The working track-name
+// editor uses the native window field editor; a borderless child window did
+// not reliably retain keyboard focus and left editing effectively disabled.
+@interface MXFolderGuideMask : NSView
+@end
+@implementation MXFolderGuideMask
+-(NSView*)hitTest:(NSPoint)point{(void)point;return nil;}
+@end
+
+@interface MXTCPVolumeOverlay : NSView
+@property(nonatomic,copy) NSString *volumeText;
+@property(nonatomic) BOOL showsTrackName;
+@end
+@implementation MXTCPVolumeOverlay
+-(BOOL)isOpaque{return YES;}
+-(BOOL)isFlipped{return YES;}
+-(NSView*)hitTest:(NSPoint)point{(void)point;return nil;}
+-(void)drawRect:(NSRect)dirty{
+ (void)dirty;
+ drawTCPReadout(self.volumeText,self.bounds,self.showsTrackName,
+                MAX(1.0,self.window.backingScaleFactor));
 }
 @end
 namespace {
@@ -540,6 +564,29 @@ NSRect volumeRect(void *t){
  // substitute tcp.volume, which can be a different control on other themes.
  return labelRect(t,"P_UI_RECT:tcp.volume.label");
 }
+NSRect arrangeViewportOnScreen(){
+ if(!mainHwnd||!swellGetDlgItem)return NSZeroRect;
+ void *main=mainHwnd();
+ if(!main)return NSZeroRect;
+ constexpr int arrangeControlID=1000;
+ id arrangeView=(__bridge id)swellGetDlgItem(main,arrangeControlID);
+ return [arrangeView isKindOfClass:NSView.class]?visibleOnScreen(arrangeView):NSZeroRect;
+}
+bool readoutIsInsideTCPViewport(void *t,NSRect rect,NSRect viewport){
+ if(!t||NSIsEmptyRect(rect))return false;
+ const double top=trackNumber(t,"I_TCPSCREENY");
+ const double height=trackNumber(t,"I_TCPH");
+ const double viewportTop=top+trackNumber(t,"I_TCPY");
+ constexpr double pixelTolerance=1.0;
+ // A WALTER rectangle can follow a track above the viewport into the
+ // toolbar. Its row bounds still match, so check the viewport separately.
+ if(!std::isfinite(viewportTop)||height<=0.0||
+    NSMaxY(rect)>std::min(top,viewportTop)+pixelTolerance||
+    NSMinY(rect)<top-height-pixelTolerance)return false;
+ return NSIsEmptyRect(viewport)||
+     (NSMaxY(rect)<=NSMaxY(viewport)+pixelTolerance&&
+      NSMinY(rect)>=NSMinY(viewport)-pixelTolerance);
+}
 bool volumeVisibleAtPoint(void *t,NSRect rect){
  if(!getTrackFromPoint||NSIsEmptyRect(rect))return false;
  // WALTER may return screen rectangles for tracks that have scrolled ABOVE
@@ -575,20 +622,6 @@ bool volumeReadoutMatches(const MXVolumeItem &item,NSRect screen){
  return owner.isVisible&&!owner.isMiniaturized&&
     NSContainsRect(visibleOnScreen(canvas.superview),screen)&&
     NSEqualRects([owner convertRectToScreen:[canvas convertRect:canvas.bounds toView:nil]],screen);
-}
-bool volumeReadoutIsCovered(const MXVolumeItem &item,NSRect screen){
- if(!volumeReadoutMatches(item,screen))return false;
- NSWindow *owner=item.canvas.window;
- NSWindow *modal=NSApp.modalWindow;
- NSEvent *event=NSApp.currentEvent;
- for(NSWindow *front in NSApp.orderedWindows){
-  if(front==owner)break;
-  if(!front.isVisible||front.isMiniaturized)continue;
-  if(NSIntersectsRect(front.frame,screen)||front==modal||
-     (event.type==NSEventTypeLeftMouseDragged&&event.window==front))
-   return true;
- }
- return false;
 }
 void hideVolumeOverlay(){
  for(auto &item:volumeItems)item.canvas.hidden=YES;
@@ -665,6 +698,12 @@ void positionVolumeCaret(NSEvent *event){
  editor.selectedRange=NSMakeRange(volumeSelectionAnchor,0);
  [editor setNeedsDisplay:YES];
 }
+void drawTCPWhileTracking(NSView *view,SEL selector,NSRect dirty);
+bool paintsReadoutsInline(NSView *view){
+ return view&&view==nativeVolumeTCP&&
+     [view methodForSelector:@selector(drawRect:)]==(IMP)drawTCPWhileTracking;
+}
+
 void updateVolumeReadout(void *t,NSView *hostView,NSRect location,bool hidden,bool name=false){
  auto &items=name?nameItems:volumeItems;
  auto it=std::find_if(items.begin(),items.end(),
@@ -679,6 +718,11 @@ void updateVolumeReadout(void *t,NSView *hostView,NSRect location,bool hidden,bo
  }
  auto &item=*it;
  item.missed=0;
+ // Keep the volume text over SWELL's backing paint so the theme's
+ // native numeric formatting cannot cover the custom readout.
+ const bool inlineReadout=name&&paintsReadoutsInline(hostView);
+ const bool frameChanged=item.canvas.superview!=hostView||!NSEqualRects(item.canvas.frame,location);
+ if(item.paintsReadoutsInline&&frameChanged)[item.canvas.superview setNeedsDisplayInRect:item.canvas.frame];
  if(item.canvas.superview!=hostView){
   [item.canvas removeFromSuperview];
   NSTextField *editor=name?(track==t?field:nil):(volumeTrack==t?volumeField:nil);
@@ -695,13 +739,19 @@ void updateVolumeReadout(void *t,NSView *hostView,NSRect location,bool hidden,bo
   char currentName[65536]{};
   if(trackString(t,"P_NAME",currentName,false))text=displayTrackName(currentName).UTF8String;
  }else text=mx::trackVolumeDisplay(trackNumber(t,"D_VOL"),trackNumber(t,"B_MUTE")!=0.0);
- if(text!=item.text){
+ const bool textChanged=text!=item.text;
+ if(textChanged){
   item.text=text;
   MXTCPVolumeOverlay *canvas=(MXTCPVolumeOverlay*)item.canvas;
   canvas.volumeText=[NSString stringWithUTF8String:text.c_str()];
   [canvas setNeedsDisplay:YES];
  }
- item.canvas.hidden=hidden;
+ const bool inlineVisible=inlineReadout&&!hidden;
+ if(inlineReadout&&(frameChanged||textChanged||item.inlineReadoutVisible!=inlineVisible))
+  [hostView setNeedsDisplayInRect:location];
+ item.paintsReadoutsInline=inlineReadout;
+ item.inlineReadoutVisible=inlineVisible;
+ item.canvas.hidden=inlineReadout||hidden;
 }
 double volumeFaderSetting(const char *name,double fallback){
  int size=0;
@@ -718,12 +768,14 @@ mx::TrackVolumeRange volumeFaderRange(){
      range:mx::TrackVolumeRange{};
 }
 void applyTrackVolume(void *p,void *anchor,double target,double factor,mx::TrackVolumeRange range,bool scrolling=false){
+ if(scrolling&&trackNumber(anchor,"B_MUTE")!=0.0)return;
  struct Change {void *track;double gain;};
  std::vector<Change> gains{{anchor,trackNumber(anchor,"D_VOL")}};
  if(factor!=1.0&&trackNumber(anchor,"I_SELECTED")!=0.0){
   for(int i=0,n=countTracks(p);i<n;i++){
    void *t=getTrack(p,i);
-   if(t&&t!=anchor&&trackNumber(t,"I_SELECTED")!=0.0)
+   if(t&&t!=anchor&&trackNumber(t,"I_SELECTED")!=0.0&&
+      (!scrolling||trackNumber(t,"B_MUTE")==0.0))
     gains.push_back({t,trackNumber(t,"D_VOL")});
   }
  }
@@ -847,18 +899,9 @@ void beginVolume(void *t,NSView *view){
  if(!w.isKeyWindow&&NSApp.isActive)[w makeKeyWindow];
  if(focusVolumeEditor())volumeDiagnostic("edit: inline field focused",screen);
 }
-bool refreshReadout(void *t,NSRect rect,std::vector<MXVolumeItem> &items,bool editing,bool name){
+bool refreshReadout(void *t,NSRect rect,NSRect viewport,bool editing,bool name){
  if(NSWidth(rect)<15||NSHeight(rect)<9)return false;
- if(!volumeVisibleAtPoint(t,rect)){
-  auto existing=std::find_if(items.begin(),items.end(),
-      [t](const MXVolumeItem &item){return item.track==t;});
-  // An overlapping FX window can temporarily mask the native TCP hit.
-  if(existing!=items.end()&&volumeReadoutIsCovered(*existing,rect)){
-   existing->missed=0;
-   existing->canvas.hidden=editing;
-  }
-  return false;
- }
+ if(!readoutIsInsideTCPViewport(t,rect,viewport)&&!volumeVisibleAtPoint(t,rect))return false;
  NSView *hostView=volumeHostForScreenRect(rect);
  NSWindow *hostWindow=hostView.window;
  if(!hostWindow)return false;
@@ -890,16 +933,19 @@ void refreshVolumeReadouts(){
  for(auto &item:volumeItems)++item.missed;
  for(auto &item:nameItems)++item.missed;
  bool visible=false;
+ const NSRect viewport=arrangeViewportOnScreen();
  for(int i=0,n=countTracks(p);i<n;i++){
   void *t=getTrack(p,i);
   if(!t)continue;
-  visible|=refreshReadout(t,volumeRect(t),volumeItems,volumeField&&volumeTrack==t,false);
-  refreshReadout(t,nameRect(t),nameItems,field&&track==t,true);
+  visible|=refreshReadout(t,volumeRect(t),viewport,volumeField&&volumeTrack==t,false);
+  refreshReadout(t,nameRect(t),viewport,field&&track==t,true);
  }
  pruneReadouts(volumeItems,p,volumeRect);
  pruneReadouts(nameItems,p,nameRect);
  if(visible)volumeDiagnostic("readouts attached to native TCP window",NSZeroRect);
 }
+
+void syncCollapsedFolderMasks();
 
 // Move the layers in the same AppKit update as the host's track rows.
 void syncVolumeReadouts(){
@@ -908,17 +954,123 @@ void syncVolumeReadouts(){
  [CATransaction begin];
  [CATransaction setDisableActions:YES];
  refreshVolumeReadouts();
+ syncCollapsedFolderMasks();
  [CATransaction commit];
  refreshingVolumeReadouts=false;
 }
+void hideStaleTCPReadouts(NSWindow *windowToCheck){
+ void *p=project(-1,nullptr,0);
+ [CATransaction begin];
+ [CATransaction setDisableActions:YES];
+ auto hideStale=[&](auto &items,NSRect (*screenRect)(void*)){
+  for(auto &item:items){
+   if(item.canvas.hidden||item.canvas.window!=windowToCheck)continue;
+   if(p!=volumeItemsProject||!valid(p,item.track,"MediaTrack*")||
+      !volumeReadoutMatches(item,screenRect(item.track)))item.canvas.hidden=YES;
+  }
+ };
+ hideStale(volumeItems,volumeRect);
+ hideStale(nameItems,nameRect);
+ [CATransaction commit];
+}
+
+void syncCollapsedFolderMasks(){
+ void *p=project(-1,nullptr,0);
+ size_t used=0;
+ constexpr int guideCount=32;
+ bool collapsedGuides[guideCount]{};
+ int depth=0;
+ const NSRect viewport=arrangeViewportOnScreen();
+ for(int i=0,n=p?countTracks(p):0;i<n;++i){
+  void *t=getTrack(p,i);
+  if(!t)continue;
+  const int depthChange=static_cast<int>(trackNumber(t,"I_FOLDERDEPTH"));
+  if(depthChange>0&&depth<guideCount)
+   collapsedGuides[depth]=trackNumber(t,"I_FOLDERCOMPACT")>0;
+  const int lastGuide=std::min(depth+(depthChange>0?1:0),guideCount);
+  if(std::any_of(collapsedGuides,collapsedGuides+lastGuide,[](bool collapsed){return collapsed;})){
+   const NSRect gutter=labelRect(t,"P_UI_RECT:tcp.custom.trackLeftMarginFill");
+   if(!NSIsEmptyRect(gutter)){
+    for(int guide=0;guide<lastGuide;++guide){
+     if(!collapsedGuides[guide])continue;
+     for(const char *element:{"folderGuide","folderGuideTip"}){
+      char property[64];
+      std::snprintf(property,sizeof(property),"P_UI_RECT:tcp.custom.%s%d",element,guide+1);
+      const NSRect mask=NSIntersectionRect(labelRect(t,property),gutter);
+      if(!readoutIsInsideTCPViewport(t,mask,viewport))continue;
+      NSView *tcp=volumeHostForScreenRect(mask);
+      if(!tcp.window)continue;
+      const NSRect local=[tcp convertRect:[tcp.window convertRectFromScreen:mask] fromView:nil];
+      if(used==collapsedFolderMasks.size()){
+       NSView *cover=[[MXFolderGuideMask alloc]initWithFrame:local];
+       cover.wantsLayer=YES;
+       // The active theme paints trackLeftMarginFill in this same color.
+       cover.layer.backgroundColor=volumeBackground().CGColor;
+       collapsedFolderMasks.push_back(cover);
+      }
+      NSView *cover=collapsedFolderMasks[used++];
+      if(!NSEqualRects(cover.frame,local))cover.frame=local;
+      if(cover.superview!=tcp){
+       [cover removeFromSuperview];
+       [tcp addSubview:cover positioned:NSWindowAbove relativeTo:nil];
+      }
+     }
+    }
+   }
+  }
+  depth=std::max(0,depth+depthChange);
+ }
+ while(collapsedFolderMasks.size()>used){
+  [collapsedFolderMasks.back() removeFromSuperview];
+  collapsedFolderMasks.pop_back();
+ }
+}
+
+void drawInlineTrackName(NSView *view,NSRect dirty,void *t,NSRect screen,NSRect viewport){
+ NSWindow *w=view.window;
+ if(NSWidth(screen)<15||NSHeight(screen)<9||
+    !NSContainsRect(visibleOnScreen(view),screen))return;
+ NSRect local=[view convertRect:[w convertRectFromScreen:screen] fromView:nil];
+ // The FX window can steal the screen hit while the TCP is still painting
+ // a partially visible readout behind it. Use the native track row bounds.
+ if(!NSIntersectsRect(dirty,local)||
+    (!readoutIsInsideTCPViewport(t,screen,viewport)&&!volumeVisibleAtPoint(t,screen)))return;
+ char currentName[65536]{};
+ if(!trackString(t,"P_NAME",currentName,false))return;
+ [NSGraphicsContext saveGraphicsState];
+ NSAffineTransform *transform=[NSAffineTransform transform];
+ [transform translateXBy:NSMinX(local) yBy:view.isFlipped?NSMinY(local):NSMaxY(local)];
+ if(!view.isFlipped)[transform scaleXBy:1 yBy:-1];
+ [transform concat];
+ drawTCPReadout(displayTrackName(currentName),NSMakeRect(0,0,NSWidth(local),NSHeight(local)),true,
+                MAX(1.0,w.backingScaleFactor));
+ [NSGraphicsContext restoreGraphicsState];
+}
+
+void drawInlineTrackNames(NSView *view,NSRect dirty){
+ void *p=project(-1,nullptr,0);
+ if(!p)return;
+ const NSRect viewport=arrangeViewportOnScreen();
+ for(int i=0,n=countTracks(p);i<n;++i){
+  void *t=getTrack(p,i);
+  if(!t)continue;
+  if(!field||t!=track)drawInlineTrackName(view,dirty,t,nameRect(t),viewport);
+ }
+}
+
 void drawTCPWhileTracking(NSView *view,SEL selector,NSRect dirty){
  IMP original=tcpPaintHooks.original(view,selector);
  if(!original)return;
+ NSWindow *paintWindow=view.window;
+ const bool tcpPaint=host.reg&&view==nativeVolumeTCP&&paintWindow;
+ // Use the track's new coordinates before SWELL presents the moved rows.
+ const bool tracking=tcpPaint&&(paintWindow==tcpTrackingWindow||
+     paintWindow==folderClickWindow||paintWindow==tcpScrollWindow);
+ if(tracking)syncVolumeReadouts();
+ else if(tcpPaint)hideStaleTCPReadouts(paintWindow);
  ((void(*)(id,SEL,NSRect))original)(view,selector,dirty);
- // SWELL can repaint inside its mouse tracking loop without an AppKit
- // sendEvent: call for each drag. Use the geometry from this native paint.
- if(host.reg&&view==nativeVolumeTCP&&tcpTrackingWindow&&view.window==tcpTrackingWindow)
-  syncVolumeReadouts();
+ if(tcpPaint)drawInlineTrackNames(view,dirty);
+ if(tracking)syncVolumeReadouts();
 }
 void tickVolume(bool afterScroll=false){
  if(volumeField){
@@ -995,6 +1147,9 @@ bool scrollTrackVolume(NSEvent *event){
 
  // Ignore gesture momentum so the gain stops changing when the fingers stop.
  if(event.momentumPhase!=NSEventPhaseNone)return true;
+ // Consume the wheel even when muted so REAPER's native fader cannot
+ // change the hidden gain or pass the gesture through to the arrange view.
+ if(trackNumber(anchor,"B_MUTE")!=0.0)return true;
  if(volumeField&&!finishVolume(true))return true;
  if(project(-1,nullptr,0)!=p||!valid(p,anchor,"MediaTrack*"))return true;
 
@@ -1141,7 +1296,31 @@ bool mouseEvent(NSEvent *event){
  }
  return false;
 }
+void restoreLegacyFolderLayouts(){
+ void *p=project(-1,nullptr,0);
+ if(!p||p==folderLayoutMigrationProject)return;
+ folderLayoutMigrationProject=p;
+ constexpr std::string_view tag="CharonClosed_";
+ for(int i=0,n=countTracks(p);i<n;++i){
+  void *t=getTrack(p,i);
+  char current[256]{};
+  if(!t||!trackString(t,"P_TCP_LAYOUT",current,false))continue;
+  std::string layout=current;
+  const auto start=layout.find(tag);
+  if(start==std::string::npos)continue;
+  const std::string_view prefix=std::string_view(layout).substr(0,start);
+  if(!prefix.empty()&&prefix!="CharonFrozen_"&&prefix!="CharonItemsLocked_"&&
+     prefix!="CharonItemsLocked_CharonFrozen_")continue;
+  const auto suffix=std::string_view(layout).substr(start+tag.size());
+  if(suffix.empty()||(suffix.back()!='A'&&suffix.back()!='B'&&suffix.back()!='C'))continue;
+  if(prefix.empty()&&suffix.substr(0,8)=="default_")layout.clear();
+  else layout.erase(start,tag.size());
+  trackString(t,"P_TCP_LAYOUT",layout.data(),true);
+ }
+}
+
 void tick(){
+ if(NSEvent.pressedMouseButtons==0&&!folderClickWindow)restoreLegacyFolderLayouts();
  if(volumeScrollUndo.project&&
     (project(-1,nullptr,0)!=volumeScrollUndo.project||
      NSProcessInfo.processInfo.systemUptime>=volumeScrollUndo.deadline))finishVolumeScrollUndo();
@@ -1174,13 +1353,16 @@ extern "C" void MixolveUpdateTCPVolumeLayout(NSEvent *event,bool afterDispatch){
  NSWindow *w=event.window;
  if(!w)return;
  if(event.type==NSEventTypeScrollWheel){
-  auto inWindow=[w](const MXVolumeItem &item){return item.canvas.window==w;};
-  if(w!=volumeWindow&&w!=window&&std::none_of(volumeItems.begin(),volumeItems.end(),inWindow)&&
-     std::none_of(nameItems.begin(),nameItems.end(),inWindow))return;
-  if(afterDispatch)tickVolume(true);
-  else{
-   for(auto &item:volumeItems)if(inWindow(item))item.canvas.hidden=YES;
-   for(auto &item:nameItems)if(inWindow(item))item.canvas.hidden=YES;
+  if(afterDispatch){
+   if(tcpScrollWindow==w){
+    tickVolume(true);
+    tcpScrollWindow=nil;
+   }
+  }else{
+   auto inWindow=[w](const MXVolumeItem &item){return item.canvas.window==w;};
+   if(w==nativeVolumeTCP.window||w==volumeWindow||w==window||
+      std::any_of(volumeItems.begin(),volumeItems.end(),inWindow)||
+      std::any_of(nameItems.begin(),nameItems.end(),inWindow))tcpScrollWindow=w;
   }
   return;
  }
@@ -1188,8 +1370,22 @@ extern "C" void MixolveUpdateTCPVolumeLayout(NSEvent *event,bool afterDispatch){
   tcpTrackingWindow=nil;
   NSPoint point=[w convertPointToScreen:event.locationInWindow];
   NSView *tcp=volumeHostForScreenRect(NSMakeRect(point.x,point.y,1,1));
-  if(tcp&&tcp==nativeVolumeTCP&&tcp.window==w)tcpTrackingWindow=w;
+  folderClickWindow=nil;
+  if(tcp&&tcp==nativeVolumeTCP&&tcp.window==w){
+   tcpTrackingWindow=w;
+   void *p=project(-1,nullptr,0);
+   void *t=getTrackFromPoint((int)floor(point.x),(int)floor(point.y),nullptr);
+   if(p&&t&&valid(p,t,"MediaTrack*")&&trackNumber(t,"I_FOLDERDEPTH")>0&&
+      contains(labelRect(t,"P_UI_RECT:tcp.foldercomp"),point)){
+    folderClickWindow=w;
+   }
+  }
   return;
+ }
+ if(afterDispatch&&folderClickWindow==w&&
+    (event.type==NSEventTypeLeftMouseDown||event.type==NSEventTypeLeftMouseUp)){
+  if(tcpTrackingWindow!=w)tickVolume();
+  if(event.type==NSEventTypeLeftMouseUp)folderClickWindow=nil;
  }
  if(!afterDispatch||tcpTrackingWindow!=w)return;
  switch(event.type){
@@ -1202,6 +1398,12 @@ extern "C" void MixolveUpdateTCPVolumeLayout(NSEvent *event,bool afterDispatch){
    break;
   default:break;
  }
+}
+extern "C" bool MixolveShouldBatchTCPPaint(NSEvent *event){
+ if(event.type==NSEventTypeScrollWheel)
+  return tcpScrollWindow&&event.window==tcpScrollWindow;
+ return folderClickWindow&&event.window==folderClickWindow&&
+     (event.type==NSEventTypeLeftMouseDown||event.type==NSEventTypeLeftMouseUp);
 }
 extern "C" void MixolveUpdateTCPVolumePointer(NSEvent *event){
  NSWindow *w=volumeWindow;
@@ -1230,10 +1432,13 @@ extern "C" bool MixolveTrackNameEntry(ep::Info *info){
    hideVolumeOverlay();
    clearReadouts(volumeItems);
    clearReadouts(nameItems);
+   for(NSView *cover:collapsedFolderMasks)[cover removeFromSuperview];
+   collapsedFolderMasks.clear();
    volumeItemsProject=nullptr;
   }
   host={};delegate=nil;volumeDelegate=nil;
-  nativeVolumeTCP=nil;tcpTrackingWindow=nil;swellClassName=nullptr;
+  nativeVolumeTCP=nil;tcpTrackingWindow=nil;tcpScrollWindow=nil;swellClassName=nullptr;swellGetDlgItem=nullptr;
+  folderClickWindow=nil;folderLayoutMigrationProject=nullptr;
   swallowRelease=false;swallowedKey=-1;volumePress={};volumeCaretClick={};volumeSelectionAnchor=NSNotFound;return true;
  }
  if(host.reg)return true;
@@ -1251,7 +1456,10 @@ extern "C" bool MixolveTrackNameEntry(ep::Info *info){
   return false;
  }
  host=*info;delegate=[MXTCPNameDelegate new];volumeDelegate=[MXTCPVolumeDelegate new];
- if(auto get=mx::findSwellAPI())swellClassName=(decltype(swellClassName))get("GetClassName");
+ if(auto get=mx::findSwellAPI()){
+  swellClassName=(decltype(swellClassName))get("GetClassName");
+  swellGetDlgItem=(decltype(swellGetDlgItem))get("GetDlgItem");
+ }
  tcpPaintHooks.install(NSClassFromString(@"REAPERSwell_hwnd"),@selector(drawRect:),(IMP)drawTCPWhileTracking);
  MixolveSetTCPNameMouseFilter(mouseEvent);return true;
 }

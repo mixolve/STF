@@ -4,6 +4,7 @@
 // IME composition and text-editor input remain untouched.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include "fx-windows.hpp"
 #include "objc-hooks.hpp"
@@ -11,6 +12,7 @@
 
 extern "C" void MixolveUpdateTCPVolumePointer(NSEvent *);
 extern "C" void MixolveUpdateTCPVolumeLayout(NSEvent *,bool);
+extern "C" bool MixolveShouldBatchTCPPaint(NSEvent *);
 
 namespace {
 bool (*mouseFilter)(NSEvent *) = nullptr;
@@ -171,6 +173,11 @@ void sendEvent(id self, SEL selector, NSEvent *event) {
             }
         }
         MixolveUpdateTCPVolumeLayout(forward, false);
+        const bool batchTCPPaint = MixolveShouldBatchTCPPaint(forward);
+        if (batchTCPPaint) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+        }
         NSWindow *previousFX = shortcutFXWindow;
         shortcutFXWindow = fx;
         ((void (*)(id, SEL, NSEvent *))originalSend)(self, selector, forward);
@@ -185,6 +192,7 @@ void sendEvent(id self, SEL selector, NSEvent *event) {
             default: break;
         }
         MixolveUpdateTCPVolumeLayout(forward, true);
+        if (batchTCPPaint) [CATransaction commit];
     }
     // AppKit and SWELL can both reset the pointer during mouse dispatch.
     MixolveUpdateTCPVolumePointer(event);
