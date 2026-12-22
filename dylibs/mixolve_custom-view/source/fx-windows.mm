@@ -133,6 +133,7 @@ static NSMutableArray *savedPresetPanels = nil;
 static NSMapTable<NSWindow *, NSNumber *> *presetOverrides = nil;
 // Stable FX GUIDs are used to restore focused per-FX overrides after restart.
 static NSMapTable<NSWindow *, NSString *> *presetWindowKeys = nil;
+static id editorObserver = nil;
 static id keyObserver = nil, closeObserver = nil, resizeObserver = nil, updateObserver = nil, terminateObserver = nil;
 static bool applicationTerminating = false;
 static CFAbsoluteTime nextUpdate = 0;
@@ -166,9 +167,11 @@ static uint64_t lastWindowSignature = 0;
 @property (nonatomic, strong) NSView *contentRoot;
 @property (nonatomic) NSUInteger originalAutoresizingMask;
 @property (nonatomic) NSSize previousContentMinSize;
-@property (nonatomic) CGFloat removedHeight;
-// The frame may refuse the requested shrink (e.g. during host re-layout).
-// Restore only the height that NSWindow actually lost.
+// Host area clipped away above and below the plug-in editor.
+@property (nonatomic) CGFloat topInset;
+@property (nonatomic) CGFloat bottomInset;
+@property (nonatomic, weak) NSView *editor;
+// Height the NSWindow actually lost; restore only this much.
 @property (nonatomic) CGFloat appliedWindowCrop;
 @end
 @implementation MXPresetPanelSnapshot @end
@@ -1654,14 +1657,103 @@ static void updatePresetViewport(MXPresetPanelSnapshot *snap) {
     NSView *root = snap.contentRoot;
     if (!w || !root || w.contentView != root) return;
     NSRect visible = [w contentRectForFrameRect:w.frame];
-    NSRect target = NSMakeRect(0.0, 0.0, NSWidth(visible),
-                               NSHeight(visible) + snap.removedHeight);
+    // The frame view is not flipped: a negative origin clips the bottom.
+    NSRect target = NSMakeRect(0.0, -snap.bottomInset, NSWidth(visible),
+                               NSHeight(visible) + snap.topInset + snap.bottomInset);
     NSRect current = root.frame;
     if (std::fabs(NSWidth(current) - NSWidth(target)) > 0.5 ||
         std::fabs(NSHeight(current) - NSHeight(target)) > 0.5 ||
         std::fabs(NSMinX(current)) > 0.5 ||
-        std::fabs(NSMinY(current)) > 0.5)
+        std::fabs(NSMinY(current) - NSMinY(target)) > 0.5)
         [root setFrame:target];
+}
+static bool isSwellContainer(NSView *view) {
+    return [NSStringFromClass(view.class).lowercaseString containsString:@"swell_hwnd"];
+}
+// The plug-in editor inside REAPER's FX window: the large pane below the header
+// row. REAPER may also leave empty space under it, so both edges are measured.
+static NSView *findFXEditorView(NSView *root) {
+    if (!root) return nil;
+    const CGFloat width = NSWidth(root.bounds);
+    NSView *host = root;
+    for (int depth = 0; depth < 6; ++depth) {
+        NSView *filler = nil, *editor = nil;
+        CGFloat area = 0.0;
+        for (NSView *child in host.subviews) {
+            if (child.isHidden || !isSwellContainer(child)) continue;
+            NSRect r = [child convertRect:child.bounds toView:root];
+            CGFloat top = root.isFlipped ? NSMinY(r) - NSMinY(root.bounds)
+                                         : NSMaxY(root.bounds) - NSMaxY(r);
+            if (top < 8.0) {
+                if (NSWidth(r) >= width * 0.95 && NSHeight(r) >= NSHeight(root.bounds) * 0.8)
+                    filler = child;
+                continue;
+            }
+            if (top > 90.0 || NSWidth(r) < width * 0.65 || NSHeight(r) < 40.0) continue;
+            if (NSWidth(r) * NSHeight(r) > area) { area = NSWidth(r) * NSHeight(r); editor = child; }
+        }
+        if (editor) {
+            // A lone native plug-in view defines the size more precisely.
+            NSView *only = editor.subviews.count == 1 ? editor.subviews.firstObject : nil;
+            return only && !only.isHidden && !isSwellContainer(only) &&
+                   NSHeight(only.frame) >= 40.0 ? only : editor;
+        }
+        if (!filler) return nil;
+        host = filler;
+    }
+    return nil;
+}
+static bool editorInsets(NSView *root, NSView *editor, CGFloat *top, CGFloat *height) {
+    if (!root || !editor || !isAncestor(root, editor)) return false;
+    NSRect r = [editor convertRect:editor.bounds toView:root];
+    *top = std::round(root.isFlipped ? NSMinY(r) - NSMinY(root.bounds)
+                                     : NSMaxY(root.bounds) - NSMaxY(r));
+    *height = std::round(NSHeight(r));
+    return *top >= 8.0 && *top <= 90.0 && *height >= 40.0;
+}
+static CGFloat validBottomInset(CGFloat value) {
+    return value > 0.0 && value <= 90.0 ? value : 0.0;
+}
+// Invariant while the header is hidden: the visible window is exactly the
+// editor, and REAPER's content view keeps its own natural (larger) size.
+static void fitPresetViewport(MXPresetPanelSnapshot *snap) {
+    static bool fitting = false;
+    NSWindow *w = snap.window;
+    NSView *root = snap.contentRoot;
+    if (fitting || !w || !root || w.contentView != root || !w.isVisible || w.isMiniaturized ||
+        (w.styleMask & NSWindowStyleMaskFullScreen)) return;
+    fitting = true;
+    updatePresetViewport(snap);
+    CGFloat top = 0.0, height = 0.0;
+    NSView *editor = snap.editor;
+    const bool found = !editor || !isAncestor(root, editor);
+    if (found) editor = findFXEditorView(root);
+    if (editorInsets(root, editor, &top, &height)) {
+        if (found) {
+            snap.editor = editor;
+            snap.bottomInset = validBottomInset(NSHeight(root.bounds) - top - height);
+        }
+        snap.topInset = top;
+        NSRect frame = w.frame;
+        const CGFloat delta = NSHeight([w contentRectForFrameRect:frame]) - height;
+        if (std::fabs(delta) > 0.5) {
+            frame.size.height -= delta;
+            frame.origin.y += delta; // keep the top edge in place
+            @try { [w setFrame:frame display:YES animate:NO]; }
+            @catch (__unused NSException *exception) {}
+        }
+        updatePresetViewport(snap);
+        snap.appliedWindowCrop = snap.topInset + snap.bottomInset;
+    }
+    fitting = false;
+}
+// Deferred: REAPER must finish its own layout before the editor is measured.
+static void scheduleViewportFit(MXPresetPanelSnapshot *snap) {
+    __weak MXPresetPanelSnapshot *pending = snap;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MXPresetPanelSnapshot *current = pending;
+        if (current && [savedPresetPanels containsObject:current]) fitPresetViewport(current);
+    });
 }
 static void restorePresetPanel(MXPresetPanelSnapshot *snap) {
     NSWindow *w = snap.window;
@@ -1762,17 +1854,27 @@ static bool hidePresetPanel(NSWindow *w) {
     NSView *root = w.contentView;
     if (!root || NSWidth(root.bounds) < 130.0 || NSHeight(root.bounds) < 110.0)
         return false;
-    CGFloat crop = presetCropHeight(w);
-    if (crop < 16.0) return false;
+    CGFloat top = 0.0, height = 0.0, bottom = 0.0;
+    NSView *editor = findFXEditorView(root);
+    if (editorInsets(root, editor, &top, &height)) {
+        bottom = validBottomInset(NSHeight(root.bounds) - top - height);
+    } else {
+        editor = nil;
+        top = presetCropHeight(w);
+    }
+    if (top < 16.0 && !editor) return false;
+    const CGFloat crop = top + bottom;
     NSRect previous = w.frame;
-    if (NSHeight(previous) < crop + 110.0) return false;
+    if (NSHeight(previous) < crop + (editor ? 40.0 : 110.0)) return false;
 
     MXPresetPanelSnapshot *snap = [MXPresetPanelSnapshot new];
     snap.window = w;
     snap.contentRoot = root;  // preserve the exact SWELL root throughout the toggle
     snap.originalAutoresizingMask = root.autoresizingMask;
     snap.previousContentMinSize = w.contentMinSize;
-    snap.removedHeight = crop;
+    snap.topInset = top;
+    snap.bottomInset = bottom;
+    snap.editor = editor;
     snap.appliedWindowCrop = 0.0;
     [savedPresetPanels addObject:snap];
     @try {
@@ -2037,6 +2139,7 @@ static void clearObservers() {
     if (closeObserver) { [center removeObserver:closeObserver]; closeObserver = nil; }
     if (updateObserver) { [center removeObserver:updateObserver]; updateObserver = nil; }
     if (resizeObserver) { [center removeObserver:resizeObserver]; resizeObserver = nil; }
+    if (editorObserver) { [center removeObserver:editorObserver]; editorObserver = nil; }
     if (focusMouseObserver) { [NSEvent removeMonitor:focusMouseObserver]; focusMouseObserver = nil; }
     if (terminateObserver) { [center removeObserver:terminateObserver]; terminateObserver = nil; }
 }
@@ -2214,9 +2317,13 @@ extern "C" bool MixolveFXWindowsStart(ep::Info *info) {
         resizeObserver = [center addObserverForName:NSWindowDidResizeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
             NSWindow *w = note.object;
             MXPresetPanelSnapshot *preset = findPresetSnapshot(w);
-            if (preset) updatePresetViewport(preset);
+            if (preset) { updatePresetViewport(preset); scheduleViewportFit(preset); }
             rememberMonitoringHeightFromUserResize(w);
             if (w == resolveMain()) applyArrangeViewSettings();
+        }];
+        editorObserver = [center addObserverForName:NSViewFrameDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            for (MXPresetPanelSnapshot *preset in savedPresetPanels)
+                if (preset.editor == note.object) scheduleViewportFit(preset);
         }];
         updateObserver = [center addObserverForName:NSApplicationDidUpdateNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
             applyArrangeViewSettings();
@@ -2234,7 +2341,7 @@ extern "C" bool MixolveFXWindowsStart(ep::Info *info) {
             // plug-in-view reparenting is permitted.
             for (MXPresetPanelSnapshot *preset in [savedPresetPanels copy]) {
                 NSWindow *window = preset.window;
-                if (window && window.isVisible) updatePresetViewport(preset);
+                if (window && window.isVisible) fitPresetViewport(preset);
             }
             // Always inspect newly opened windows: otherwise an FX-specific
             // persisted override is never restored when both global toggles
